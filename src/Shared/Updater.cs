@@ -1,4 +1,4 @@
-// Автообновление через GitHub Releases с проверкой SHA256.
+// Автообновление через GitHub Releases с проверкой SHA256. Общее для HWMonitor и HWReceiver.
 using System;
 using System.IO;
 using System.Net;
@@ -11,6 +11,11 @@ static class Updater
 {
     public const string Repo = "don-pardon42/hwmonitor";
 
+    /// <summary>Имя exe в релизе (HWMonitor.exe или HWReceiver.exe).</summary>
+    public static string AssetName;
+    /// <summary>Куда установлена программа; этот файл и подменяется.</summary>
+    public static string TargetPath;
+
     public class Release
     {
         public Version Version;
@@ -19,11 +24,16 @@ static class Updater
 
     public static Version Current { get { return Assembly.GetExecutingAssembly().GetName().Version; } }
 
+    public static string VersionText
+    {
+        get { Version v = Current; return v.Major + "." + v.Minor + "." + v.Build; }
+    }
+
     static WebClient Client()
     {
         var wc = new WebClient();
         wc.Encoding = Encoding.UTF8;
-        wc.Headers[HttpRequestHeader.UserAgent] = "HWMonitor/" + Program.VersionText;
+        wc.Headers[HttpRequestHeader.UserAgent] = Path.GetFileNameWithoutExtension(AssetName) + "/" + VersionText;
         return wc;
     }
 
@@ -54,13 +64,13 @@ static class Updater
     public static string Download(Release rel)
     {
         string baseUrl = "https://github.com/" + Repo + "/releases/download/" + rel.Tag + "/";
-        string newPath = Path.Combine(Program.Root, "HWMonitor.new.exe");
+        string newPath = TargetPath + ".new";
         string expected;
         using (var wc = Client())
         {
-            expected = wc.DownloadString(baseUrl + "HWMonitor.exe.sha256").Trim().Split(' ', '\t')[0].ToLowerInvariant();
+            expected = wc.DownloadString(baseUrl + AssetName + ".sha256").Trim().Split(' ', '\t')[0].ToLowerInvariant();
             if (!Regex.IsMatch(expected, "^[0-9a-f]{64}$")) throw new Exception("в релизе нет корректной контрольной суммы");
-            wc.DownloadFile(baseUrl + "HWMonitor.exe", newPath);
+            wc.DownloadFile(baseUrl + AssetName, newPath);
         }
         string actual = Sha256(newPath);
         if (actual != expected)
@@ -74,18 +84,17 @@ static class Updater
     /// <summary>Подменяет запущенный exe новым (переименовать запущенный файл Windows разрешает).</summary>
     public static void Apply(string newPath)
     {
-        string target = Program.ExePath;
-        string old = target + ".old";
+        string old = TargetPath + ".old";
         if (File.Exists(old)) File.Delete(old);
-        File.Move(target, old);
-        try { File.Move(newPath, target); }
-        catch { File.Move(old, target); throw; }
+        File.Move(TargetPath, old);
+        try { File.Move(newPath, TargetPath); }
+        catch { File.Move(old, TargetPath); throw; }
     }
 
     public static void CleanupOld()
     {
-        try { File.Delete(Program.ExePath + ".old"); } catch { }
-        try { File.Delete(Path.Combine(Program.Root, "HWMonitor.new.exe")); } catch { }
+        try { File.Delete(TargetPath + ".old"); } catch { }
+        try { File.Delete(TargetPath + ".new"); } catch { }
     }
 
     static string Sha256(string path)

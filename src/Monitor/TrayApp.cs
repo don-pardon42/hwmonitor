@@ -1,4 +1,4 @@
-// Иконка в трее: сторож фонового движка, уведомления, автообновление, отправка в Telegram.
+// Иконка в трее: сторож фонового движка, уведомления, автообновление, отправка отчётов (ZeroTier, Telegram).
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -14,7 +14,7 @@ using System.Windows.Forms;
 class TrayApp : ApplicationContext
 {
     readonly string root = Program.Root;
-    readonly string logDir, crashDir, scriptPath, autostartOffFlag, sentFile, appLog;
+    readonly string logDir, crashDir, scriptPath, autostartOffFlag, appLog;
 
     readonly NotifyIcon tray;
     readonly System.Windows.Forms.Timer timer;
@@ -36,12 +36,12 @@ class TrayApp : ApplicationContext
     Dictionary<string, string> status = new Dictionary<string, string>();
     bool oldMonitorWarned;
 
-    // Telegram
+    // Отправка отчётов
     TgConfig tg;
-    readonly List<string> critQueue = new List<string>();
-    readonly HashSet<string> sentCrashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    DateTime nextTgTry = DateTime.MinValue;
-    int tgBusy;
+    ZtConfig zt;
+    List<Channel> channels = new List<Channel>();
+    DateTime nextHeartbeat = DateTime.MinValue;
+    int hbBusy;
 
     // Обновления
     DateTime nextUpdateCheck;
@@ -53,7 +53,6 @@ class TrayApp : ApplicationContext
         crashDir = Path.Combine(root, "crashes");
         scriptPath = Path.Combine(root, "monitor.ps1");
         autostartOffFlag = Path.Combine(root, "autostart.off");
-        sentFile = Path.Combine(root, "telegram_sent.txt");
         appLog = Path.Combine(logDir, "app.log");
         Directory.CreateDirectory(logDir);
         Directory.CreateDirectory(crashDir);
@@ -74,8 +73,8 @@ class TrayApp : ApplicationContext
         menu.Items.Add("Папка логов", null, (s, e) => OpenFolder(logDir));
         menu.Items.Add("Отчёты о сбоях", null, (s, e) => OpenFolder(crashDir));
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Отправить логи в Telegram", null, (s, e) => SendLogsManual());
-        menu.Items.Add("Настройки Telegram...", null, (s, e) => ShowSettings());
+        menu.Items.Add("Отправить логи", null, (s, e) => SendLogsManual());
+        menu.Items.Add("Настройки отправки...", null, (s, e) => ShowSettings());
         menu.Items.Add(new ToolStripSeparator());
         autostartItem = new ToolStripMenuItem("Запускать при входе в Windows", null, (s, e) => ToggleAutostart());
         menu.Items.Add(autostartItem);
@@ -97,7 +96,8 @@ class TrayApp : ApplicationContext
         if (autostart) ThreadPool.QueueUserWorkItem(_ => RegisterTask());
 
         tg = TgConfig.Load();
-        LoadSentCrashes();
+        zt = ZtConfig.Load();
+        BuildChannels();
 
         // Не показываем старые события, только новые.
         evFile = TodayEventsFile();
@@ -196,7 +196,7 @@ class TrayApp : ApplicationContext
         ReadNewEvents();
         ReadStatus();
         UpdateIcon();
-        TelegramTick();
+        ChannelsTick();
 
         if (DateTime.Now >= nextUpdateCheck)
         {
@@ -249,11 +249,12 @@ class TrayApp : ApplicationContext
         {
             lastCrit = DateTime.Now;
             Balloon("HW Monitor: критическое событие", Trim(msg.Replace("[CRIT] ", ""), 250), ToolTipIcon.Error, 15000);
-            if (tg.IsSet && tg.SendCrit)
-            {
-                critQueue.Add(line.Length > 11 ? line.Substring(11) : line); // без даты, только время
-                if (critQueue.Count > 30) critQueue.RemoveAt(0);
-            }
+            foreach (var ch in channels)
+                if (ch.N.Enabled && ch.N.WantsCrit)
+                {
+                    ch.Crit.Add(line.Length > 11 ? line.Substring(11) : line); // без даты, только время
+                    if (ch.Crit.Count > 50) ch.Crit.RemoveAt(0);
+                }
         }
         else if (line.Contains("[WARN]"))
         {
@@ -311,54 +312,109 @@ class TrayApp : ApplicationContext
         tray.Text = Trim(tip, 63); // ограничение Windows для подсказки трея
     }
 
-    // ---------- Telegram ----------
-    void LoadSentCrashes()
+    // ---------- Каналы доставки: Telegram и приёмник по ZeroTier ----------
+    class Channel
+    {
+        public INotifier N;
+        public readonly List<string> Crit = new List<string>();
+        public readonly HashSet<string> Sent = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public string SentFile;
+        public DateTime NextTry = DateTime.MinValue;
+        public int Busy;
+    }
+
+    void BuildChannels()
+    {
+        var list = new List<Channel>();
+        foreach (INotifier n in new INotifier[] { new ZtNotifier(zt), new TgNotifier(tg) })
+        {
+            var ch = new Channel { N = n, SentFile = Path.Combine(root, n.Name + "_sent.txt") };
+            LoadSent(ch);
+            list.Add(ch);
+        }
+        channels = list;
+    }
+
+    bool AnyChannel { get { foreach (var ch in channels) if (ch.N.Enabled) return true; return false; } }
+
+    void LoadSent(Channel ch)
     {
         try
         {
-            if (File.Exists(sentFile))
+            if (File.Exists(ch.SentFile))
             {
-                foreach (string l in File.ReadAllLines(sentFile))
-                    if (l.Trim().Length > 0) sentCrashes.Add(l.Trim());
+                foreach (string l in File.ReadAllLines(ch.SentFile))
+                    if (l.Trim().Length > 0) ch.Sent.Add(l.Trim());
             }
             else
             {
-                // Первый запуск: старые отчёты не шлём, только новые.
-                foreach (string f in Directory.GetFiles(crashDir, "*.txt")) sentCrashes.Add(Path.GetFileName(f));
-                File.WriteAllLines(sentFile, sentCrashes);
+                // Новый канал: старые отчёты не шлём, только новые.
+                foreach (string f in Directory.GetFiles(crashDir, "*.txt")) ch.Sent.Add(Path.GetFileName(f));
+                File.WriteAllLines(ch.SentFile, ch.Sent);
             }
         }
         catch { }
     }
 
-    void MarkSent(string name)
+    void MarkSent(Channel ch, string name)
     {
-        sentCrashes.Add(name);
-        try { File.AppendAllText(sentFile, name + "\r\n"); } catch { }
+        ch.Sent.Add(name);
+        try { File.AppendAllText(ch.SentFile, name + "\r\n"); } catch { }
     }
 
-    void TelegramTick()
+    void ChannelsTick()
     {
-        if (!tg.IsSet || DateTime.Now < nextTgTry || Interlocked.CompareExchange(ref tgBusy, 1, 0) != 0) return;
+        foreach (var ch in channels) ChannelTick(ch);
+
+        // Пульс раз в минуту: приёмник видит текущее состояние и замечает, если ноут пропал.
+        if (zt.IsSet && DateTime.Now >= nextHeartbeat && Interlocked.CompareExchange(ref hbBusy, 1, 0) == 0)
+        {
+            nextHeartbeat = DateTime.Now.AddSeconds(60);
+            string hb = HeartbeatText();
+            var n = new ZtNotifier(zt);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { n.Heartbeat(hb); } catch { }
+                hbBusy = 0;
+            });
+        }
+    }
+
+    string HeartbeatText()
+    {
+        ReadStatus();
+        var sb = new StringBuilder();
+        foreach (var kv in status) if (kv.Key != "_age") sb.Append(kv.Key).Append('=').Append(kv.Value).Append("\r\n");
+        sb.Append("age=").Append(S("_age")).Append("\r\n");
+        sb.Append("engine=").Append(child != null && !child.HasExited ? "ok" : "down").Append("\r\n");
+        sb.Append("lastcrit=").Append(lastCrit == DateTime.MinValue ? "" : lastCrit.ToString("yyyy-MM-dd HH:mm:ss")).Append("\r\n");
+        return sb.ToString();
+    }
+
+    void ChannelTick(Channel ch)
+    {
+        if (!ch.N.Enabled || DateTime.Now < ch.NextTry || Interlocked.CompareExchange(ref ch.Busy, 1, 0) != 0) return;
 
         string crash = null;
-        if (tg.SendCrash)
+        if (ch.N.WantsCrash)
             try
             {
                 foreach (string f in Directory.GetFiles(crashDir, "*.txt"))
-                    if (!sentCrashes.Contains(Path.GetFileName(f))) { crash = f; break; }
+                    if (!ch.Sent.Contains(Path.GetFileName(f))) { crash = f; break; }
             }
             catch { }
 
         string critText = null;
-        if (critQueue.Count > 0)
+        List<string> critLines = null;
+        if (ch.Crit.Count > 0)
         {
-            critText = "🔴 " + Environment.MachineName + ": критические события\n" + string.Join("\n", critQueue.ToArray());
-            critQueue.Clear();
+            critLines = new List<string>(ch.Crit);
+            critText = "🔴 " + Environment.MachineName + ": критические события\n" + string.Join("\n", critLines.ToArray());
+            ch.Crit.Clear();
         }
-        if (crash == null && critText == null) { tgBusy = 0; return; }
+        if (crash == null && critText == null) { ch.Busy = 0; return; }
 
-        TgConfig c = tg;
+        INotifier n = ch.N;
         ThreadPool.QueueUserWorkItem(_ =>
         {
             bool ok = true;
@@ -370,26 +426,26 @@ class TrayApp : ApplicationContext
                     try
                     {
                         string head = string.Join("\n", ReadHead(crash, 6));
-                        Telegram.SendDocument(c, zip, "💥 " + Environment.MachineName + ": внезапное выключение\n" + head);
+                        n.SendFile(zip, "💥 " + Environment.MachineName + ": внезапное выключение\n" + head);
                     }
                     finally { try { File.Delete(zip); } catch { } }
                     string name = Path.GetFileName(crash);
-                    OnUi(() => MarkSent(name));
+                    OnUi(() => MarkSent(ch, name));
                 }
-                if (critText != null) Telegram.SendMessage(c, critText);
+                if (critText != null) n.SendText(critText);
             }
             catch (Exception ex)
             {
                 ok = false;
-                Log("Telegram: " + ex.Message);
-                // Нет сети: вернём сообщение в очередь и повторим позже.
-                if (critText != null) OnUi(() => critQueue.Insert(0, critText.Substring(critText.IndexOf('\n') + 1)));
+                Log(n.Title + ": " + ex.Message);
+                // Нет связи: вернём события в очередь и повторим позже.
+                if (critLines != null) OnUi(() => ch.Crit.InsertRange(0, critLines));
             }
             OnUi(() =>
             {
-                // Критические события шлём не чаще раза в 2 минуты, чтобы не спамить при цикле сбоев.
-                nextTgTry = DateTime.Now.AddSeconds(ok ? 120 : 60);
-                tgBusy = 0;
+                ch.NextTry = DateTime.Now.AddSeconds(ok ? n.MinIntervalSec : 60);
+                if (ch.Crit.Count > 50) ch.Crit.RemoveRange(0, ch.Crit.Count - 50);
+                ch.Busy = 0;
             });
         });
     }
@@ -413,37 +469,47 @@ class TrayApp : ApplicationContext
 
     void SendLogsManual()
     {
-        if (!tg.IsSet) { ShowSettings(); if (!tg.IsSet) return; }
+        if (!AnyChannel) { ShowSettings(); if (!AnyChannel) return; }
         Balloon("HW Monitor", "Собираю и отправляю логи за 3 дня...", ToolTipIcon.Info, 3000);
-        TgConfig c = tg;
+        var targets = new List<INotifier>();
+        foreach (var ch in channels) if (ch.N.Enabled) targets.Add(ch.N);
         string st = StatusText();
         ThreadPool.QueueUserWorkItem(_ =>
         {
-            string err = null;
+            var done = new List<string>();
+            var errs = new List<string>();
+            string zip = null;
             try
             {
-                string zip = Telegram.BuildLogZip(3, null);
-                try { Telegram.SendDocument(c, zip, "📋 Логи с " + Environment.MachineName + " (HW Monitor v" + Program.VersionText + ")\n\n" + st); }
-                finally { try { File.Delete(zip); } catch { } }
+                zip = Telegram.BuildLogZip(3, null);
+                foreach (INotifier n in targets)
+                {
+                    try { n.SendFile(zip, "📋 Логи с " + Environment.MachineName + " (HW Monitor v" + Program.VersionText + ")\n\n" + st); done.Add(n.Title); }
+                    catch (Exception ex) { errs.Add(n.Title + ": " + ex.Message); }
+                }
             }
-            catch (Exception ex) { err = ex.Message; }
+            catch (Exception ex) { errs.Add(ex.Message); }
+            finally { if (zip != null) try { File.Delete(zip); } catch { } }
             OnUi(() =>
             {
-                if (err == null) Balloon("HW Monitor", "Логи отправлены в Telegram.", ToolTipIcon.Info, 4000);
-                else Balloon("HW Monitor: не отправлено", err, ToolTipIcon.Error, 8000);
+                if (done.Count > 0) Balloon("HW Monitor", "Логи отправлены: " + string.Join(", ", done.ToArray()), ToolTipIcon.Info, 5000);
+                if (errs.Count > 0) Balloon("HW Monitor: не всё отправлено", string.Join("\n", errs.ToArray()), ToolTipIcon.Error, 8000);
             });
         });
     }
 
     void ShowSettings()
     {
-        using (var f = new SettingsForm(tg))
+        using (var f = new SettingsForm(tg, zt))
         {
-            if (f.ShowDialog() == DialogResult.OK && f.Result != null)
+            if (f.ShowDialog() == DialogResult.OK && f.ResultTg != null)
             {
-                tg = f.Result;
-                try { tg.Save(); }
+                tg = f.ResultTg;
+                zt = f.ResultZt;
+                try { tg.Save(); zt.Save(); }
                 catch (Exception ex) { MessageBox.Show("Не удалось сохранить настройки: " + ex.Message, "HW Monitor"); }
+                BuildChannels();
+                nextHeartbeat = DateTime.MinValue;
             }
         }
     }
@@ -516,7 +582,7 @@ class TrayApp : ApplicationContext
         sb.AppendLine();
         sb.Append(StatusText());
         sb.AppendLine("Движок мониторинга: " + (child != null && !child.HasExited ? "работает" : "НЕ работает, перезапуск..."));
-        sb.AppendLine("Telegram: " + (tg.IsSet ? "настроен" : "не настроен"));
+        sb.AppendLine("Приёмник ZeroTier: " + (zt.IsSet ? zt.Address : "не настроен") + ";  Telegram: " + (tg.IsSet ? "настроен" : "не настроен"));
         sb.AppendLine();
         sb.AppendLine("Последние события:");
         if (recent.Count == 0) sb.AppendLine("  (пока ничего с момента запуска)");

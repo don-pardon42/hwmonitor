@@ -20,14 +20,7 @@ static class Program
 
     public static string ExePath { get { return Path.Combine(Root, "HWMonitor.exe"); } }
 
-    public static string VersionText
-    {
-        get
-        {
-            Version v = Assembly.GetExecutingAssembly().GetName().Version;
-            return v.Major + "." + v.Minor + "." + v.Build;
-        }
-    }
+    public static string VersionText { get { return Updater.VersionText; } }
 
     [STAThread]
     static void Main(string[] args)
@@ -38,6 +31,8 @@ static class Program
         Application.SetCompatibleTextRenderingDefault(false);
 
         bool updated = Array.IndexOf(args, "--updated") >= 0;
+        Updater.AssetName = "HWMonitor.exe";
+        Updater.TargetPath = ExePath;
 
         if (!IsAdmin())
         {

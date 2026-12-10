@@ -1,5 +1,5 @@
 @echo off
-rem Сборка HWMonitor.exe встроенным в Windows компилятором .NET Framework (ничего ставить не нужно).
+rem Сборка HWMonitor.exe и HWReceiver.exe встроенным в Windows компилятором .NET Framework (ничего ставить не нужно).
 setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
@@ -10,8 +10,15 @@ if not exist "%CSC%" (
     exit /b 1
 )
 if not exist dist mkdir dist
-"%CSC%" /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 /win32icon:src\app.ico ^
-  /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll ^
-  /resource:src\monitor.ps1,monitor.ps1 /out:dist\HWMonitor.exe src\*.cs
+set "REFS=/r:System.Windows.Forms.dll /r:System.Drawing.dll"
+
+"%CSC%" /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 /win32icon:src\Monitor\app.ico ^
+  %REFS% /r:System.IO.Compression.dll /resource:src\Monitor\monitor.ps1,monitor.ps1 ^
+  /out:dist\HWMonitor.exe src\Version.cs src\Shared\*.cs src\Monitor\*.cs
 if errorlevel 1 exit /b 1
-echo Готово: dist\HWMonitor.exe
+
+"%CSC%" /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 /win32icon:src\Receiver\receiver.ico ^
+  %REFS% /out:dist\HWReceiver.exe src\Version.cs src\Shared\*.cs src\Receiver\*.cs
+if errorlevel 1 exit /b 1
+
+echo Готово: dist\HWMonitor.exe, dist\HWReceiver.exe

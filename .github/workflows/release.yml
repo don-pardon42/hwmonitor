@@ -43,14 +43,16 @@ jobs:
         shell: cmd
         run: build.cmd
 
-      - name: Контрольная сумма и архив
+      - name: Контрольные суммы и архивы
         if: steps.ver.outputs.skip == 'false'
         shell: pwsh
         run: |
-          $hash = (Get-FileHash dist/HWMonitor.exe -Algorithm SHA256).Hash.ToLower()
-          [IO.File]::WriteAllText("$PWD/dist/HWMonitor.exe.sha256", "$hash  HWMonitor.exe")
-          Compress-Archive -Path dist/HWMonitor.exe -DestinationPath dist/HWMonitor.zip
-          Write-Host "SHA256: $hash"
+          foreach ($n in 'HWMonitor', 'HWReceiver') {
+            $hash = (Get-FileHash "dist/$n.exe" -Algorithm SHA256).Hash.ToLower()
+            [IO.File]::WriteAllText("$PWD/dist/$n.exe.sha256", "$hash  $n.exe")
+            Compress-Archive -Path "dist/$n.exe" -DestinationPath "dist/$n.zip"
+            Write-Host "$n SHA256: $hash"
+          }
 
       - name: Публикация релиза
         if: steps.ver.outputs.skip == 'false'
@@ -58,5 +60,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create '${{ steps.ver.outputs.tag }}' dist/HWMonitor.exe dist/HWMonitor.exe.sha256 dist/HWMonitor.zip `
+          gh release create '${{ steps.ver.outputs.tag }}' `
+            dist/HWMonitor.exe dist/HWMonitor.exe.sha256 dist/HWMonitor.zip `
+            dist/HWReceiver.exe dist/HWReceiver.exe.sha256 dist/HWReceiver.zip `
             --target '${{ github.sha }}' --title 'HW Monitor ${{ steps.ver.outputs.tag }}' --generate-notes
