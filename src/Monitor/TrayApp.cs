@@ -46,6 +46,7 @@ class TrayApp : ApplicationContext
     // Обновления
     DateTime nextUpdateCheck;
     int updBusy;
+    DateTime nextAlive = DateTime.MinValue, lastEngineHang = DateTime.MinValue;
 
     public TrayApp(bool justUpdated)
     {
@@ -193,8 +194,16 @@ class TrayApp : ApplicationContext
         }
         else if (restarts > 0 && (DateTime.Now - child.StartTime).TotalMinutes > 5) restarts = 0;
 
+        // Отметка «программа жива»: по ней движок после сбоя точнее определит время выключения.
+        if (DateTime.Now >= nextAlive)
+        {
+            nextAlive = DateTime.Now.AddSeconds(10);
+            try { File.WriteAllText(Path.Combine(root, "alive.txt"), DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")); } catch { }
+        }
+
         ReadNewEvents();
         ReadStatus();
+        EngineWatchdog();
         UpdateIcon();
         ChannelsTick();
 
@@ -203,6 +212,24 @@ class TrayApp : ApplicationContext
             nextUpdateCheck = DateTime.Now.AddHours(6);
             CheckUpdates(false);
         }
+    }
+
+    // Сбор данных завис (чаще всего вместе с драйвером видеокарты): фиксируем и перезапускаем.
+    void EngineWatchdog()
+    {
+        if (child == null || child.HasExited) return;
+        int age;
+        if (!status.ContainsKey("_age") || !int.TryParse(status["_age"], out age)) return;
+        if (age < 90 || (DateTime.Now - child.StartTime).TotalSeconds < 120) return;
+        if ((DateTime.Now - lastEngineHang).TotalMinutes < 5) return;
+        lastEngineHang = DateTime.Now;
+        string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") +
+            " [CRIT] Сбор данных не отвечает " + age + " с — часто так бывает, когда завис драйвер видеокарты. Перезапускаю.";
+        try { File.AppendAllText(TodayEventsFile(), line + "\r\n", new UTF8Encoding(false)); } catch { }
+        Log("Движок завис (" + age + " с), перезапуск");
+        StopChild();
+        restarts = 0;
+        nextRestart = DateTime.MinValue;
     }
 
     string TodayEventsFile()

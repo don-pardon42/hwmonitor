@@ -86,6 +86,8 @@ class Machine
     public Dictionary<string, string> Status = new Dictionary<string, string>();
     public DateTime LastCrit = DateTime.MinValue;
     public bool LostAlerted;
+    public bool EngineAlerted;
+    public bool EngineStale { get { int a; return int.TryParse(S("age"), out a) && a > 90; } }
     public string S(string k) { string v; return Status.TryGetValue(k, out v) && v.Length > 0 ? v : "-"; }
 }
 
@@ -316,6 +318,13 @@ class ReceiverApp : ApplicationContext
             {
                 Machine m = Touch(machineName, ver);
                 m.Status = kv;
+                if (m.EngineStale && !m.EngineAlerted)
+                {
+                    m.EngineAlerted = true;
+                    Balloon(machineName + ": сбор данных не отвечает",
+                        "Монитор на связи, но замеры не обновлялись " + m.S("age") + " с. Часто это зависший драйвер видеокарты.", ToolTipIcon.Warning, 15000);
+                }
+                else if (!m.EngineStale) m.EngineAlerted = false;
             });
             return;
         }
@@ -439,6 +448,7 @@ class ReceiverApp : ApplicationContext
             if ((DateTime.Now - m.LastCrit).TotalMinutes < 30) crit = true;
             string g = m.S("gpu");
             if (!m.LostAlerted && g != "OK" && g != "DISABLED" && g != "-") crit = true;
+            if (!m.LostAlerted && m.EngineStale) lost = true;
             if (newest == null || m.LastSeen > newest.LastSeen) newest = m;
         }
         Icon ic = listener == null ? icGray : crit ? icRed : lost ? icYellow : icGreen;
@@ -479,7 +489,7 @@ class ReceiverApp : ApplicationContext
             sb.AppendLine("   Питание: " + (m.S("ac") == "1" ? "от сети" : m.S("ac") == "0" ? "от батареи" : "-") + ", заряд " + m.S("batt") + "%, " + m.S("rate") + " мВт");
             sb.AppendLine("   CPU: " + m.S("cpu") + "%, " + m.S("mhz") + " МГц, " + m.S("cput") + " °C");
             sb.AppendLine("   Видеокарта: " + m.S("gpu") + ", шина " + m.S("pci") + ", " + m.S("gput") + " °C, " + m.S("gpuu") + "%, " + m.S("gpup") + " Вт");
-            sb.AppendLine("   Движок мониторинга: " + (m.S("engine") == "ok" ? "работает" : m.S("engine")) +
+            sb.AppendLine("   Движок мониторинга: " + (m.EngineStale ? "НЕ ОТВЕЧАЕТ " + m.S("age") + " с" : m.S("engine") == "ok" ? "работает" : m.S("engine")) +
                           (m.S("lastcrit") != "-" ? ";  последнее критическое: " + m.S("lastcrit") : ""));
             sb.AppendLine();
         }

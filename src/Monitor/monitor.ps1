@@ -66,6 +66,13 @@ function Check-PreviousSession {
     if (-not $st.lastSample) { return }
     $ls = $st.lastSample
     $last = if ($ls -is [datetime]) { $ls } else { [datetime]::Parse([string]$ls, $Inv, [Globalization.DateTimeStyles]::RoundtripKind) }
+    # Программа в трее отмечается каждые 10 с, даже если сам сбор данных завис (например, на зависшем видеодрайвере).
+    $lastSampleTime = $last
+    $aliveFile = Join-Path $Root 'alive.txt'
+    if (Test-Path $aliveFile) {
+        $al = [datetime]::MinValue
+        if ([datetime]::TryParseExact((Get-Content $aliveFile -Raw).Trim(), 'yyyy-MM-dd HH:mm:ss', $Inv, [Globalization.DateTimeStyles]::None, [ref]$al) -and $al -gt $last -and $al -lt $boot) { $last = $al }
+    }
     if ($last -ge $boot) { return }
 
     $k41   = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=41; StartTime=$boot.AddMinutes(-2)} -MaxEvents 1)
@@ -79,6 +86,9 @@ function Check-PreviousSession {
     $R.Add('================ НЕШТАТНОЕ ЗАВЕРШЕНИЕ РАБОТЫ ================')
     $R.Add(('Последняя запись монитора: {0:yyyy-MM-dd HH:mm:ss}' -f $last))
     $R.Add(('Следующая загрузка Windows: {0:yyyy-MM-dd HH:mm:ss}' -f $boot))
+    if (($last - $lastSampleTime).TotalSeconds -gt 60) {
+        $R.Add(('ВНИМАНИЕ: замеры перестали писаться в {0:HH:mm:ss}, а программа ещё работала до {1:HH:mm:ss}. Сбор данных завис раньше сбоя — обычно так бывает, когда завис драйвер видеокарты.' -f $lastSampleTime, $last))
+    }
     if ($k41.Count -gt 0) {
         $bc = [int64]$k41[0].Properties[0].Value
         $pb = ($k41[0].Properties.Count -gt 6) -and ([int64]$k41[0].Properties[6].Value -ne 0)
@@ -192,7 +202,7 @@ function Poll-Events {
                 elseif ($lv -le 2) { Alert 'WARN' '' $txt }
                 break
             }
-            '^Microsoft-Windows-Kernel-Processor-Power$' { Alert 'WARN' 'thr37' ('Троттлинг CPU прошивкой: ' + $txt) 300; break }
+            '^Microsoft-Windows-Kernel-Processor-Power$' { if ($id -eq 37) { Alert 'WARN' 'thr37' ('Троттлинг CPU прошивкой: ' + $txt) 300 }; break }
             '^Microsoft-Windows-Kernel-PnP$' { if ($lv -le 3) { Alert 'WARN' '' $txt }; break }
             '^Microsoft-Windows-Power-Troubleshooter$' { Alert 'INFO' '' $txt; break }
             '^Windows Error Reporting$' { if ($e.Message -match 'LiveKernelEvent|BlueScreen') { Alert 'CRIT' '' $txt }; break }
